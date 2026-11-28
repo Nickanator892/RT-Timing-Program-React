@@ -88,7 +88,8 @@ function ChooseHarnPage({ setHarn }: harnProps) {
         setHarn(partNum);
         window.electron.openAnalyticsWindow();
         fetchTimes(partNum, timerMode.id);
-        setTimeout(() => nav("/timer"), 500);
+        // Just past main's 100 ms shared-data broadcast debounce (was 500 ms).
+        setTimeout(() => nav("/timer"), 150);
     }
 
     return (

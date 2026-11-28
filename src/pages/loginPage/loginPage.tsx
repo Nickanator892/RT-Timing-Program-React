@@ -143,7 +143,7 @@ function LoginPage({ setUser }: loginProps) {
             setUser(localSelectedUser);
             setTimeout(() => {
                 afterLogin();
-            }, 500);
+            }, 150);
         } else {
             setErr("Incorrect password");
             setTimeout(() => {
@@ -167,7 +167,7 @@ function LoginPage({ setUser }: loginProps) {
         setUser(found);
         setTimeout(() => {
             afterLogin();
-        }, 500);
+        }, 150);
     }
 
     function nextPage() {
