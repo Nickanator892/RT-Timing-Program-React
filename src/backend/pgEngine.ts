@@ -154,7 +154,9 @@ export function openPool(cfg: PgConfig, tuning: { lockTimeoutMs?: number; busyRe
             `-c lock_timeout=${tuning.lockTimeoutMs ?? LOCK_TIMEOUT_MS}` +
             ` -c idle_in_transaction_session_timeout=${IDLE_IN_TX_TIMEOUT_MS}`,
         max: 4,
-        idleTimeoutMillis: 30_000,
+        // Ten minutes, not 30 s: a tap after half a minute of quiet paid a
+        // fresh TCP connect + SCRAM login to the server before its query ran.
+        idleTimeoutMillis: 600_000,
         connectionTimeoutMillis: 10_000,
         keepAlive: true,
         keepAliveInitialDelayMillis: 10_000,

@@ -10,7 +10,7 @@ export function useSyncedTimer() {
     const [timerHeld] = useSharedState<boolean>("timerHeld", false);
     const ticking = isRunning && !timerHeld;
     const [localDisplay, setLocalDisplay] = useState(displayTimer);
-    const rafRef = useRef<number | null>(null);
+    const timeoutRef = useRef<number | null>(null);
     const baseTimeRef = useRef<number>(0);
     const baseElapsedRef = useRef<number>(0);
 
@@ -31,32 +31,39 @@ export function useSyncedTimer() {
         setLocalDisplay(displayTimer);
     }, [displayTimer, elapsedTime]);
 
-    // Run local RAF loop when running (and not held)
+    // Count on locally between broadcasts when running (and not held). The
+    // display only changes once a second, so wake once a second, just after
+    // the next whole second - not every animation frame. A frame loop kept the
+    // Pi's renderer and GPU drawing 40-60 frames a second for a digit that
+    // moves once (2026-11-28); main's own 1 s broadcast still corrects it.
     useEffect(() => {
+        const stop = () => {
+            if (timeoutRef.current) window.clearTimeout(timeoutRef.current);
+            timeoutRef.current = null;
+        };
         if (!ticking) {
-            if (rafRef.current) cancelAnimationFrame(rafRef.current);
-            setLocalDisplay(displayTimer); // 👈 sync display when stopped
+            stop();
+            setLocalDisplay(displayTimer); // sync display when stopped
             return;
         }
 
         if (elapsedTime === 0 && displayTimer === "00:00:00") return;
 
-        // Immediately set the correct time before starting RAF
+        // Immediately set the correct time before counting on
         baseTimeRef.current = Date.now();
         baseElapsedRef.current = elapsedTime;
-        setLocalDisplay(displayTimer); // 👈 set correct time instantly
+        setLocalDisplay(displayTimer);
 
         function tick() {
-            const now = Date.now();
-            const localElapsed = baseElapsedRef.current + (now - baseTimeRef.current);
+            const localElapsed = baseElapsedRef.current + (Date.now() - baseTimeRef.current);
             setLocalDisplay(formatTime(localElapsed));
-            rafRef.current = requestAnimationFrame(tick);
+            const toNextSecond = 1000 - (localElapsed % 1000);
+            timeoutRef.current = window.setTimeout(tick, toNextSecond + 15);
         }
 
-        rafRef.current = requestAnimationFrame(tick);
-        return () => {
-            if (rafRef.current) cancelAnimationFrame(rafRef.current);
-        };
+        const first = baseElapsedRef.current % 1000;
+        timeoutRef.current = window.setTimeout(tick, 1000 - first + 15);
+        return stop;
     }, [ticking, elapsedTime]);
 
     return localDisplay;

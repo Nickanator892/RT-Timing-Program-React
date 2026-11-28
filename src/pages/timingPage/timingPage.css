@@ -124,26 +124,54 @@ hr {
     }
 }
 
+/* The pulse is a dark layer fading in and out behind the label, not an
+   animated background-color: opacity runs on the GPU compositor, while a
+   colour animation repainted the button on the page's main thread every frame
+   for the whole build - the thread that answers taps (2026-11-28). The
+   *ButtonAnimation keyframes above are what this replaces. */
+#start-button.pressed,
+#pause-button.pressed,
+#end-button.pressed {
+    position: relative;
+    isolation: isolate;
+}
+
+#start-button.pressed::before,
+#pause-button.pressed::before,
+#end-button.pressed::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background-color: black;
+    opacity: 0;
+    pointer-events: none;
+    animation: pressedPulse 2s infinite;
+    will-change: opacity;
+}
+
+#pause-button.pressed::before,
+#end-button.pressed::before {
+    animation-duration: 0.25s;
+}
+
+@keyframes pressedPulse {
+    0%, 100% { opacity: 0; }
+    50% { opacity: 0.75; }
+}
+
 #start-button.pressed {
     background-color: green;
-    animation-name: startButtonAnimation;
-    animation-duration: 2s;
-    animation-iteration-count: infinite;
 }
 
 #pause-button.pressed {
     background-color: yellow;
-    animation-name: pauseButtonAnimation;
-    animation-duration: 0.25s;
-    animation-iteration-count: infinite;
     color: black;
 }
 
 #end-button.pressed {
     background-color: red;
-    animation-name: stopButtonAnimation;
-    animation-duration: 0.25s;
-    animation-iteration-count: infinite;
 }
 
 #start-button.pressed ~ #colour-indicator {

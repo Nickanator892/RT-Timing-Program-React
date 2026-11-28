@@ -137,14 +137,17 @@ useEffect(() => {
         while (!success && attempts < maxAttempts) {
             lastQueryError = null;
             try {
+                // Side by side, not one after another: an `await` inside the
+                // array ran the four queries in series (2026-11-28).
                 const [reasonRows, allPauseReasonsRows, userRows, allUserRows] = await Promise.all([
-                    await execQuery("SELECT * FROM HARNBUILDPAUSEREASONS WHERE active = 1"),
-                    await execQuery("SELECT * FROM HARNBUILDPAUSEREASONS"),
+                    execQuery("SELECT * FROM HARNBUILDPAUSEREASONS WHERE active = 1"),
+                    execQuery("SELECT * FROM HARNBUILDPAUSEREASONS"),
                     // Latest used first (assets/operatorOrder.ts). The plain list is the
                     // fallback, so a failed usage lookup can never empty the login page.
-                    (await execQuery(usersByLastUse())) ??
-                        (await execQuery("SELECT * FROM HARNBUILDERS WHERE active != 0")),
-                    await execQuery("SELECT * FROM HARNBUILDERS ORDER BY active DESC"),
+                    (async () =>
+                        (await execQuery(usersByLastUse())) ??
+                        (await execQuery("SELECT * FROM HARNBUILDERS WHERE active != 0")))(),
+                    execQuery("SELECT * FROM HARNBUILDERS ORDER BY active DESC"),
                 ]);
 
                 if (reasonRows && allPauseReasonsRows && userRows && allUserRows) {

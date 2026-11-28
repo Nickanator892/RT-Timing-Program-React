@@ -350,10 +350,16 @@ function startServer() {
         }
     });
 
-    serverProcess.stderr.on("data", (data) => fs.appendFileSync(logPath, `Server error: ${data.toString()}\n`));
-    serverProcess.stdout.on("data", (data) => fs.appendFileSync(logPath, `Server: ${data.toString()}\n`));
-    serverProcess.on("error", (err) => fs.appendFileSync(logPath, `Failed to start server: ${err}\n`));
-    serverProcess.on("exit", (code) => fs.appendFileSync(logPath, `Server exited with code ${code}\n`));
+    // One open append stream, not appendFileSync per chunk: the server logs
+    // every statement, and each synchronous open+write+close to the SD card ran
+    // on this process's main thread - the same thread that routes the panel's
+    // taps and sends the 1 s broadcasts (2026-11-28).
+    const logStream = fs.createWriteStream(logPath, { flags: "a" });
+    logStream.on("error", () => { /* a full or failing card must not take the app down */ });
+    serverProcess.stderr.on("data", (data) => logStream.write(`Server error: ${data.toString()}\n`));
+    serverProcess.stdout.on("data", (data) => logStream.write(`Server: ${data.toString()}\n`));
+    serverProcess.on("error", (err) => logStream.write(`Failed to start server: ${err}\n`));
+    serverProcess.on("exit", (code) => logStream.write(`Server exited with code ${code}\n`));
 }
 
 function killExistingServer() {
@@ -620,6 +626,11 @@ ipcMain.on("add-session", (event, sessionData) => {
 });
 
 ipcMain.on("open-analytics-window", () => {
+    // Only where there is a second screen to show it on (Randy, 2026-11-28).
+    // On the Pi's single panel it opened behind the full-screen timer, unseen,
+    // and kept a second renderer drawing its charts, pulsing indicators and
+    // clock the whole shift - about half of the panel's drawing work.
+    if (screen.getAllDisplays().length < 2) return;
     createAnalyticsWindow();
 });
 
