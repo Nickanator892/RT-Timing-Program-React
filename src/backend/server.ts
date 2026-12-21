@@ -1839,6 +1839,100 @@ app.post("/api/handoff/sweep", async (_req, res) => {
   res.json({ success: true, result: { resolved: n } });
 });
 
+// --------------------
+// Station commands: the glasses (and the phone) controlling this panel's build
+// --------------------
+// Randy, 2026-12-21: the AR glasses get full control of a build that is open
+// on this panel - pause with a reason, resume, end, submit. RT-MCS never edits
+// our segment (the clock lives in main's memory and the next heartbeat would
+// undo it). It queues one row in mstimercmd (HPP schema script 0057) and this
+// panel carries it out with its own button code (TimingPage's station-command
+// runner), then answers. Contract: HPP docs/glasses/GLASSES-TIMER-CONTRACT.md
+// sections 6 and 7.
+//
+// timing_app may only SELECT and UPDATE the table - nothing here inserts or
+// deletes. Every time comparison is the database's now(): never the Pi clock.
+// Before 0057 is on the database (or on SQLite) there is simply nothing to do,
+// and the page is told to ask again much later instead of every 3 s.
+let stationCmdMissingLogged = false;
+function isMissingTable(err: unknown): boolean {
+  return /mstimercmd[^\n]*does not exist|relation "mstimercmd"|no such table/i.test(String(err ?? ""));
+}
+
+/** The oldest live command for this panel, with its pause reason's name. Read-only. */
+app.get("/api/remote/pending", async (_req, res) => {
+  if (!dbConfigured()) return res.status(400).json({ success: false, error: "Database not configured" });
+  if (engine !== "pg") return res.json({ success: true, result: null, unavailable: true });
+  try {
+    const out = await runQuery(
+      `SELECT c.id AS "cmdId", c.buildid AS "buildId", c.segmentid AS "segmentId", c.action AS "action",
+              c.reasonid AS "reasonId", r.reason_name AS "reasonName", c.payload AS "payload",
+              c.bybuilderid AS "byBuilderId", c.via AS "via"
+         FROM mstimercmd c
+    LEFT JOIN HARNBUILDPAUSEREASONS r ON r.Id = c.reasonid
+        WHERE lower(c.station) = lower(?) AND c.status = 'PENDING' AND c.expiresutc > now()
+        ORDER BY c.id
+        LIMIT 1`,
+      [STATION_ID]
+    );
+    if (!out?.success) {
+      if (isMissingTable(out?.error)) {
+        if (!stationCmdMissingLogged) console.log("station commands: mstimercmd is not on this database yet (HPP 0057)");
+        stationCmdMissingLogged = true;
+        return res.json({ success: true, result: null, unavailable: true });
+      }
+      return res.status(500).json({ success: false, error: out?.error });
+    }
+    const row = Array.isArray(out.result) ? out.result[0] : null;
+    res.json({ success: true, result: row ?? null });
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
+/** Take a command before acting on it: exactly one panel, once, while it is still live. */
+app.post("/api/remote/claim", async (req, res) => {
+  if (!dbConfigured()) return res.status(400).json({ success: false, error: "Database not configured" });
+  const id = Number(req.body?.id);
+  if (!id) return res.status(400).json({ success: false, error: "id is required" });
+  try {
+    await mustRun([
+      {
+        query: `UPDATE mstimercmd SET status = 'CLAIMED'
+                 WHERE id = ? AND status = 'PENDING' AND expiresutc > now() AND lower(station) = lower(?)`,
+        params: [id, STATION_ID],
+        requireChanges: 1,
+      },
+    ]);
+    res.json({ success: true, result: { id, claimed: true } });
+  } catch (err) {
+    // Replaced by a newer command, expired, or already taken: just drop it.
+    res.json({ success: true, result: { id, claimed: false, reason: String(err) } });
+  }
+});
+
+/** The outcome, one line the wearer reads: APPLIED or REFUSED. */
+app.post("/api/remote/answer", async (req, res) => {
+  if (!dbConfigured()) return res.status(400).json({ success: false, error: "Database not configured" });
+  const id = Number(req.body?.id);
+  const status = String(req.body?.status ?? "").toUpperCase();
+  const result = String(req.body?.result ?? "").slice(0, 300);
+  if (!id) return res.status(400).json({ success: false, error: "id is required" });
+  if (!["APPLIED", "REFUSED"].includes(status)) return res.status(400).json({ success: false, error: `bad status: ${status}` });
+  try {
+    const out = await runOrQueue(`station command ${status.toLowerCase()}`, [
+      {
+        query: `UPDATE mstimercmd SET status = ?, result = ?, handledutc = now() WHERE id = ? AND status = 'CLAIMED'`,
+        params: [status, result, id],
+      },
+    ]);
+    if (!out?.success) return res.status(500).json({ success: false, error: out.error });
+    res.json({ success: true, result: { id, status }, queued: out.queued === true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
 // Every 5 minutes, and once shortly after startup.
 setTimeout(() => { void sweepStaleClaims(); }, 20_000);
 setInterval(() => { void sweepStaleClaims(); }, 5 * 60_000);
