@@ -56,6 +56,24 @@ const modeName = (id: number) => timerModes.find((m) => m.id === id)?.label.repl
 /** Must match the seeded reason name in the backend migration. */
 const CLOCKED_OUT_REASON = "Clocked out (QuickBooks)";
 
+/** Station commands (HPP schema 0057 mstimercmd): how often an open build asks
+ *  for one. RT-MCS gives each command 60 s to be claimed. */
+const STATION_CMD_POLL_MS = 3_000;
+/** Before 0057 is on the database the backend says "unavailable": ask rarely. */
+const STATION_CMD_IDLE_MS = 60_000;
+/** One command for this panel, as /api/remote/pending hands it over. */
+type StationCommand = {
+    cmdId: number;
+    buildId: number;
+    segmentId: number | null;
+    action: "pause" | "resume" | "end" | "submit";
+    reasonId: number | null;
+    reasonName: string | null;
+    payload: string;
+    byBuilderId: number;
+    via: string;
+};
+
 /** What became of this panel's live build (TimingPage reconcileLiveBuild). */
 type LiveState = "open" | "adopted" | "ended" | "idle" | "missing" | "unknown";
 
@@ -1394,6 +1412,69 @@ function TimingPage({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [selectedUser?.Id, isRunning, timerDone]);
 
+    // --- Station commands: the glasses (or the phone) controlling this build ---
+    // Randy, 2026-12-21: "Full control of Pi builds" from the AR glasses. RT-MCS
+    // never touches this panel's segment; it queues a command (HPP schema 0057
+    // mstimercmd, contract HPP docs/glasses/GLASSES-TIMER-CONTRACT.md section 7)
+    // and this runner carries it out with the very code the buttons run, then
+    // answers APPLIED or REFUSED with one line for the wearer. It never guesses:
+    // a Submit that would ask a question the command did not answer is refused
+    // with "Finish on the timer".
+    //
+    // Shared-state rule (see the second-operator effect): decide from refs after
+    // a short settle, never from a value captured when the poll was scheduled.
+    const stationCmdRunner = useRef<(cmd: StationCommand) => Promise<void>>(async () => {});
+    /** Set only while a remote Submit runs: the answers the questions take
+     *  instead of opening their dialogs, and what was missing. */
+    const remoteAnswerRef = useRef<{
+        decision: "EXTRA" | "SPREAD" | null;
+        stepDone: Record<string, number> | null;
+        needs: string | null;
+    } | null>(null);
+    const errRef = useRef<unknown>(err);
+    errRef.current = err;
+
+    useEffect(() => {
+        if (!selectedUserLoaded || !timerDoneLoaded) return;
+        let cancelled = false;
+        let busy = false;
+        let nextAt = 0;
+        const tick = async () => {
+            if (cancelled || busy || Date.now() < nextAt) return;
+            const L = latest.current;
+            // Only a build open on this panel can be commanded; nothing to ask otherwise.
+            if (L.timerDone || !(Number(L.currentBuildId) > 0) || !L.selectedUser?.Id) return;
+            busy = true;
+            try {
+                const r = await fetch("http://localhost:5000/api/remote/pending")
+                    .then((x) => x.json())
+                    .catch(() => null);
+                if (!r?.success) return;
+                if (r.unavailable) {
+                    nextAt = Date.now() + STATION_CMD_IDLE_MS;
+                    return;
+                }
+                const cmd = r.result as StationCommand | null;
+                if (!cmd) return;
+                await new Promise((res) => setTimeout(res, 400));
+                if (cancelled) return;
+                const claim = await postApi("/api/remote/claim", { id: cmd.cmdId }).catch(() => null);
+                if (!claim?.claimed) return;
+                await stationCmdRunner.current(cmd);
+            } catch (e) {
+                console.warn("station command failed:", e);
+            } finally {
+                busy = false;
+            }
+        };
+        const id = window.setInterval(tick, STATION_CMD_POLL_MS);
+        return () => {
+            cancelled = true;
+            window.clearInterval(id);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [selectedUserLoaded, timerDoneLoaded]);
+
     // --- Second operator: back to one crew member, on its own ------------
     // Two people on one harness record double time, and the expensive failure
     // is forgetting to drop the pairing: every later harness then bills twice
@@ -1833,6 +1914,13 @@ function TimingPage({
 
     /** Resolves once the operator picks a button on the extra-units dialog. */
     function askExtraUnitsQuestion(args: ExtraUnitsArgs): Promise<UnitDecision | "CANCEL"> {
+        // A station command's Submit (runStationCommand): its answer, or refuse - never guess.
+        const remote = remoteAnswerRef.current;
+        if (remote) {
+            if (remote.decision) return Promise.resolve(remote.decision);
+            remote.needs = "it asks whether these are extra harnesses or the same time spread across the order.";
+            return Promise.resolve("CANCEL");
+        }
         return new Promise((resolve) => setExtraUnitsPrompt({ ...args, resolve }));
     }
 
@@ -1932,6 +2020,13 @@ function TimingPage({
             const row = rows.find((r) => r.pn === pn);
             if (row) row.units++;
             else rows.push({ pn, units: 1, done: true });
+        }
+        // A station command's Submit: its ticks, and finished (ticked, the dialog's own default) where it gave none.
+        const remote = remoteAnswerRef.current;
+        if (remote) {
+            const out: Record<string, 0 | 1> = {};
+            for (const r of rows) out[r.pn] = remote.stepDone && Number(remote.stepDone[r.pn]) === 0 ? 0 : 1;
+            return out;
         }
         return new Promise((resolve) => setStepDonePrompt({ step: modeName(timerMode.id), rows, resolve }));
     }
@@ -2477,6 +2572,101 @@ function TimingPage({
         if (button === "end") resetTimer();
         if (button === "submit") submitTime();
     };
+
+    /** One station command (see the poll above), with the buttons' own code. */
+    async function runStationCommand(cmd: StationCommand): Promise<void> {
+        const L = latest.current;
+        const from = cmd.via === "phone" ? "the RT-MCS phone timer" : "the glasses";
+        const errText = () => {
+            const e = errRef.current as any;
+            return e ? String(e?.message ?? e) : "";
+        };
+        const answer = async (status: "APPLIED" | "REFUSED", result: string) => {
+            await postApi("/api/remote/answer", { id: cmd.cmdId, status, result }).catch((e) =>
+                console.warn("station command answer failed:", e)
+            );
+        };
+        if (Number(cmd.buildId) !== Number(L.currentBuildId)) return answer("REFUSED", "That build is no longer on this timer.");
+        if (Number(cmd.byBuilderId) !== Number(L.selectedUser?.Id ?? 0))
+            return answer("REFUSED", `This timer is ${L.selectedUser?.name ?? "someone else"}'s - control it there.`);
+        if (inFlight.submit || inFlight.roll || disableButtons)
+            return answer("REFUSED", "The timer is busy - try again in a moment.");
+        if (extraUnitsPrompt || stepDonePrompt) return answer("REFUSED", "The timer is asking a question - answer it there.");
+
+        if (cmd.action === "pause") {
+            if (!L.isRunning) return answer("REFUSED", "The timer is not running.");
+            if (!cmd.reasonId) return answer("REFUSED", "No pause reason was given.");
+            // pauseTimer without the trip to the reason page: the reason came with
+            // the command, preset the way the QuickBooks clock-out pause does it,
+            // so Resume writes the pause row as usual.
+            if (inFlight.roll) inFlight.stoppedDuringRoll = true;
+            const at = formatTimestamp(new Date().toISOString());
+            closeBobbin(false, at);
+            window.electron.timerPause();
+            setIsRunning(false);
+            setActiveButton("pause");
+            setPauseStart(at);
+            setEndTime(at);
+            window.electron.updateSharedData({ pauseReason: { Id: String(cmd.reasonId), name: cmd.reasonName ?? "" } });
+            setErr(`Paused from ${from}: ${cmd.reasonName ?? ""}`);
+            return answer("APPLIED", `Paused: ${cmd.reasonName ?? ""}`.trim());
+        }
+        if (cmd.action === "end") {
+            if (!L.isRunning) return answer("REFUSED", "The timer is not running.");
+            setActiveButton("end");
+            resetTimer();
+            setErr(`Stopped from ${from}`);
+            return answer("APPLIED", "Stopped");
+        }
+        if (cmd.action === "resume") {
+            if (L.isRunning) return answer("REFUSED", "The timer is already running.");
+            setErr("");
+            setActiveButton("start");
+            await startTimer();
+            const fresh = await window.electron.getSharedData();
+            if (fresh?.isRunning) {
+                setErr(`Resumed from ${from}`);
+                return answer("APPLIED", "Resumed");
+            }
+            return answer("REFUSED", errText() || "The timer did not resume - check it there.");
+        }
+        if (cmd.action === "submit") {
+            if (L.isRunning) return answer("REFUSED", "The timer is still running - stop or pause it first.");
+            if (L.batchMode || sharedPrebuild || (packSession?.buildId && packSession.buildId === Number(L.currentBuildId)))
+                return answer("REFUSED", "Finish on the timer: a batch, shared prebuild or packaging time is submitted there.");
+            let p: any = {};
+            try {
+                p = cmd.payload ? JSON.parse(cmd.payload) : {};
+            } catch {
+                p = {};
+            }
+            if (p?.units != null && Number(p.units) !== 1)
+                return answer("REFUSED", "Finish on the timer: it records one unit unless Batch is ticked there.");
+            remoteAnswerRef.current = {
+                decision: p?.decision === "EXTRA" || p?.decision === "SPREAD" ? p.decision : null,
+                stepDone: p?.stepDone && typeof p.stepDone === "object" ? p.stepDone : null,
+                needs: null,
+            };
+            let needs: string | null = null;
+            setErr("");
+            setActiveButton("submit");
+            try {
+                await submitTime();
+            } finally {
+                needs = remoteAnswerRef.current?.needs ?? null;
+                remoteAnswerRef.current = null;
+            }
+            const fresh = await window.electron.getSharedData();
+            if (fresh?.timerDone === true && !(Number(fresh?.currentBuildId ?? 0) > 0)) {
+                setErr(`Submitted from ${from}`);
+                return answer("APPLIED", "Submitted 1 unit");
+            }
+            if (needs) return answer("REFUSED", `Finish on the timer: ${needs}`);
+            return answer("REFUSED", errText() || "Not submitted - finish on the timer.");
+        }
+        return answer("REFUSED", `Unknown command ${cmd.action}.`);
+    }
+    stationCmdRunner.current = runStationCommand;
 
 
     return (
